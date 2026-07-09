@@ -7,6 +7,8 @@ Google カレンダーに予定として追加できるアプリ。
 
 ## Web 版(サーバー不要)
 
+**公開ページ: https://kenta-wakasa.github.io/ImageToCalendar/** (GitHub Pages / main ブランチの `/docs`)
+
 静的ファイル 3 つ(`docs/index.html` + `app.js` + `styles.css`)だけで完結する Web アプリ。
 
 - **OCR はブラウザ内で完結**: Tesseract.js(WASM)を日本語+英語モデルで実行。画像・テキストがアプリのサーバーに送信されることはない(そもそもサーバーが存在しない)。Tesseract.js 本体と言語データは初回に CDN から読み込まれる
