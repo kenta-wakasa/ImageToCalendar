@@ -73,19 +73,140 @@ let workerPromise = null;
 
 function getWorker() {
   if (!workerPromise) {
-    workerPromise = Tesseract.createWorker("jpn+eng");
+    workerPromise = (async () => {
+      const worker = await Tesseract.createWorker("jpn", 1);
+      await worker.setParameters({
+        tessedit_pageseg_mode: "3",     // ページ全体の自動レイアウト解析
+        preserve_interword_spaces: "1",
+        user_defined_dpi: "300",
+      });
+      return worker;
+    })();
   }
   return workerPromise;
 }
 
-async function recognizeLines(imageSource) {
+// 認識前の画像前処理:
+// 拡大 → グレースケール → 白抜き文字の自動反転 → 適応二値化。
+// スマホで撮ったポスター(色背景・照明ムラ・白抜き文字)への耐性を上げる。
+const OCR_MIN_SIDE = 1600;
+const OCR_MAX_PIXELS = 6000000;
+
+// 画像を読み込み、拡大 + グレースケール化した画素配列を返す
+async function loadGrayscale(source) {
+  const bitmap = await createImageBitmap(source);
+  let scale = Math.max(1, OCR_MIN_SIDE / Math.min(bitmap.width, bitmap.height));
+  if (bitmap.width * bitmap.height * scale * scale > OCR_MAX_PIXELS) {
+    scale = Math.sqrt(OCR_MAX_PIXELS / (bitmap.width * bitmap.height));
+  }
+  const w = Math.max(1, Math.round(bitmap.width * scale));
+  const h = Math.max(1, Math.round(bitmap.height * scale));
+  const cv = document.createElement("canvas");
+  cv.width = w;
+  cv.height = h;
+  const ctx = cv.getContext("2d", { willReadFrequently: true });
+  ctx.imageSmoothingQuality = "high";
+  ctx.drawImage(bitmap, 0, 0, w, h);
+  bitmap.close();
+
+  const px = ctx.getImageData(0, 0, w, h).data;
+  const gray = new Uint8Array(w * h);
+  let sum = 0;
+  for (let i = 0; i < gray.length; i++) {
+    const g = (px[i * 4] * 77 + px[i * 4 + 1] * 151 + px[i * 4 + 2] * 28) >> 8;
+    gray[i] = g;
+    sum += g;
+  }
+  return { w, h, gray, mean: sum / gray.length };
+}
+
+// 積分画像を使った適応二値化(照明ムラ・グラデーション背景に強い)。
+// invert=true なら明るい文字(白抜き)を黒文字として取り出す。
+function binarize({ w, h, gray }, invert) {
+  const n = w * h;
+  const src = invert
+    ? Uint8Array.from(gray, (v) => 255 - v)
+    : gray;
+
+  const iw = w + 1;
+  const integral = new Uint32Array(iw * (h + 1));
+  for (let y = 0; y < h; y++) {
+    let rowSum = 0;
+    for (let x = 0; x < w; x++) {
+      rowSum += src[y * w + x];
+      integral[(y + 1) * iw + (x + 1)] = integral[y * iw + (x + 1)] + rowSum;
+    }
+  }
+
+  const cv = document.createElement("canvas");
+  cv.width = w;
+  cv.height = h;
+  const ctx = cv.getContext("2d", { willReadFrequently: true });
+  const imageData = ctx.createImageData(w, h);
+  const px = imageData.data;
+  const half = Math.max(12, Math.round(Math.min(w, h) / 24));
+  const C = 12; // 局所平均よりこの分だけ暗い画素を文字とみなす
+  for (let y = 0; y < h; y++) {
+    const y0 = Math.max(0, y - half);
+    const y1 = Math.min(h, y + half + 1);
+    for (let x = 0; x < w; x++) {
+      const x0 = Math.max(0, x - half);
+      const x1 = Math.min(w, x + half + 1);
+      const area = (y1 - y0) * (x1 - x0);
+      const total = integral[y1 * iw + x1] - integral[y0 * iw + x1] - integral[y1 * iw + x0] + integral[y0 * iw + x0];
+      const value = src[y * w + x] * area <= total - C * area ? 0 : 255;
+      const p = (y * w + x) * 4;
+      px[p] = value;
+      px[p + 1] = value;
+      px[p + 2] = value;
+      px[p + 3] = 255;
+    }
+  }
+  ctx.putImageData(imageData, 0, 0);
+  return cv;
+}
+
+const JAPANESE_CHAR = /[぀-ヿ㐀-鿿]/;
+
+function cleanLine(line) {
+  return line
+    .normalize("NFKC") // 全角英数字・記号を半角に統一(日付パースの前提)
+    .replace(/(?<=[^\x00-\x7F])\s+(?=[^\x00-\x7F])/g, "") // 日本語文字間の余計な空白を詰める
+    .replace(/\s{2,}/g, " ")
+    .trim();
+}
+
+// 日本語も数字も含まない短い行は誤検出ノイズとみなす
+function isNoiseLine(line) {
+  return line.length < 8 && !JAPANESE_CHAR.test(line) && !/\d/.test(line);
+}
+
+async function ocrOnce(canvas) {
   const worker = await getWorker();
-  const { data } = await worker.recognize(imageSource);
-  return data.text
+  const { data } = await worker.recognize(canvas);
+  const lines = data.text
     .split("\n")
-    // 日本語 OCR は文字間に余計な空白が入りやすいので詰める
-    .map((line) => line.replace(/(?<=[^\x00-\x7F])\s+(?=[^\x00-\x7F])/g, "").trim())
-    .filter((line) => line.length > 0);
+    .map(cleanLine)
+    .filter((line) => line.length > 0 && !isNoiseLine(line));
+  // 文字量 × 信頼度で結果の良さを採点する
+  const chars = lines.join("").length;
+  return { lines, confidence: data.confidence, score: chars * Math.max(1, data.confidence) };
+}
+
+async function recognizeLines(imageSource) {
+  const grayImage = await loadGrayscale(imageSource);
+
+  // まず黒文字と仮定して認識(全体が暗い画像は白抜きと仮定)
+  const firstInvert = grayImage.mean < 128;
+  let best = await ocrOnce(binarize(grayImage, firstInvert));
+
+  // 結果が乏しければ極性を反転して再認識し、良い方を採用する
+  // (明るい色背景 + 白文字のポスターはこちらで拾える)
+  if (best.confidence < 70 || best.lines.length < 2) {
+    const flipped = await ocrOnce(binarize(grayImage, !firstInvert));
+    if (flipped.score > best.score) best = flipped;
+  }
+  return best.lines;
 }
 
 // ---------- イベント抽出(iOS 版 EventParser の移植) ----------
